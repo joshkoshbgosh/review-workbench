@@ -1,0 +1,256 @@
+From 4c3ad165b4f79ecb3e7af485d4e4bfe9be775450 Mon Sep 17 00:00:00 2001
+From: Josh <josh@example.com>
+Date: Sun, 29 Nov 2026 16:09:55 -0500
+Subject: [PATCH 2/2] Add minimal public programmatic API and change hooks
+
+---
+ diff-review.el           | 156 ++++++++++++++++++++++++++++++++++++++-
+ test/diff-review-test.el |  32 ++++++++
+ 2 files changed, 184 insertions(+), 4 deletions(-)
+
+diff --git a/diff-review.el b/diff-review.el
+index f242909..3ac128f 100644
+--- a/diff-review.el
++++ b/diff-review.el
+@@ -190,6 +190,19 @@ Without a background of its own, it takes `diff-review-comment's.")
+ (defconst diff-review-format "diff-review/1"
+   "The value of the format key a review file starts with.")
+ 
++(defvar diff-review-after-change-hook nil
++  "Hook run after a review file is modified and persisted.
++Each function receives three arguments: FILE, KIND (`viewed',
++`comments', or `verdict'), and DETAILS.")
++
++(defvar diff-review-after-refresh-hook nil
++  "Hook run after a review buffer finishes loading or refreshing.
++Each function receives one argument: FILE.")
++
++(defvar diff-review-verdict-hook nil
++  "Hook run after a review verdict is persisted.
++Each function receives three arguments: FILE, STATE, and HEAD.")
++
+ ;;;; State
+ 
+ ;; In the review buffer.
+@@ -523,7 +536,10 @@ Returns t, as `write-contents-functions' expects."
+       (if flag
+           (puthash path hash diff-review--viewed)
+         (remhash path diff-review--viewed)))
+-    (diff-review--write)))
++    (diff-review--write)
++    (run-hook-with-args 'diff-review-after-change-hook
++                        buffer-file-name 'viewed
++                        (list :path path :viewed (not (null flag))))))
+ 
+ ;;;; Comments
+ 
+@@ -593,7 +609,9 @@ appending beside Emacs loses nothing.  The review buffer must be current."
+                        diff-review--comments)
+     (diff-review--scan))
+   (diff-review--render-all)
+-  (diff-review--redecorate-files))
++  (diff-review--redecorate-files)
++  (run-hook-with-args 'diff-review-after-change-hook
++                      buffer-file-name 'comments nil))
+ 
+ (defun diff-review--add-comment (path lines blob body)
+   "Add a thread of BODY on LINES of PATH as BLOB has it, and return it.
+@@ -656,7 +674,11 @@ The review buffer must be current."
+       (puthash "at" (format-time-string "%FT%T%:z") verdict)
+       (puthash "verdict" verdict diff-review--data))
+     (diff-review--write)
+-    (diff-review--render-all)))
++    (diff-review--render-all)
++    (run-hook-with-args 'diff-review-verdict-hook buffer-file-name state tip)
++    (run-hook-with-args 'diff-review-after-change-hook
++                        buffer-file-name 'verdict
++                        (list :state state :head tip))))
+ 
+ (defun diff-review--hunk-field (n)
+   "Group N of the hunk header just matched, as a number; 1 when it is absent."
+@@ -952,7 +974,8 @@ The review buffer must be current."
+   (diff-review--refresh-files)
+   (when diff-review--superseded              ; its windows show the new tip's files now
+     (diff-review--remove-worktree diff-review--superseded)
+-    (setq diff-review--superseded nil)))
++    (setq diff-review--superseded nil))
++  (run-hook-with-args 'diff-review-after-refresh-hook buffer-file-name))
+ 
+ (defun diff-review--check-tip (window-or-frame)
+   "Note when the head of the review shown in WINDOW-OR-FRAME has moved on.
+@@ -2463,5 +2486,130 @@ checked out."
+     (diff-review-find-file (diff-review--branch-file root branch)
+                            (or (diff-review--main-worktree root) root) nil branch)))
+ 
++;;;; Programmatic API
++
++(defun diff-review-branch-file (root branch)
++  "Return the canonical review file path for BRANCH in repository ROOT."
++  (diff-review--branch-file root branch))
++
++(defun diff-review-range-file (root old new)
++  "Return the canonical review file path for commit range OLD..NEW in ROOT."
++  (diff-review--range-file root old new))
++
++(defun diff-review--resolve-review-buffer (review)
++  "Return the live `diff-review-mode' buffer for REVIEW (buffer or file path)."
++  (cond
++   ((bufferp review)
++    (unless (and (buffer-live-p review)
++                 (with-current-buffer review (derived-mode-p 'diff-review-mode)))
++      (error "Not a live diff-review buffer: %S" review))
++    review)
++   ((stringp review)
++    (let ((abs (expand-file-name review)))
++      (or (get-file-buffer abs)
++          (save-window-excursion
++            (diff-review-find-file abs)
++            (current-buffer)))))
++   ((null review)
++    (diff-review--review-buffer))
++   (t (error "Invalid review designator: %S" review))))
++
++(defun diff-review-snapshot (&optional review)
++  "Return a plist snapshot of REVIEW (buffer, file path, or current review).
++Keys: `:file', `:root', `:base', `:head', `:tip', `:moved', `:turn',
++`:verdict', `:files', and `:comments'."
++  (let ((buf (diff-review--resolve-review-buffer review)))
++    (with-current-buffer buf
++      (list :file buffer-file-name
++            :root diff-review--root
++            :base diff-review--base-name
++            :head diff-review--head
++            :tip diff-review--tip
++            :moved diff-review--moved
++            :turn (diff-review--turn)
++            :verdict (gethash "verdict" diff-review--data)
++            :files (mapcar (lambda (f)
++                             (append (copy-sequence f)
++                                     (list :viewed (diff-review--viewed-p f))))
++                           diff-review--files)
++            :comments (append diff-review--comments nil)))))
++
++(defun diff-review-set-viewed (review path flag)
++  "Set PATH viewed state to FLAG in REVIEW and return non-nil if found."
++  (with-current-buffer (diff-review--resolve-review-buffer review)
++    (let ((file (seq-find (lambda (f) (equal (plist-get f :path) path))
++                          diff-review--files)))
++      (unless file
++        (user-error "File not in review: %s" path))
++      (diff-review--set-viewed file flag)
++      (diff-review--render-all)
++      t)))
++
++(defun diff-review-add-comment (review path lines body &optional blob author)
++  "Add a comment with BODY on PATH at LINES (FIRST . LAST) in REVIEW.
++Optional BLOB overrides the blob hash; optional AUTHOR overrides
++`diff-review-author'.  Returns the newly created comment hash table."
++  (with-current-buffer (diff-review--resolve-review-buffer review)
++    (let ((diff-review-author (or author diff-review-author)))
++      (diff-review--add-comment path lines blob body))))
++
++(defun diff-review-reply-comment (review comment-id body &optional author)
++  "Append a reply with BODY to COMMENT-ID in REVIEW.
++Optional AUTHOR overrides `diff-review-author'."
++  (with-current-buffer (diff-review--resolve-review-buffer review)
++    (let ((diff-review-author (or author diff-review-author)))
++      (diff-review--modify-comments
++       (lambda ()
++         (let ((c (or (diff-review--comment comment-id)
++                      (user-error "Comment not found: %s" comment-id))))
++           (puthash "replies"
++                    (vconcat (or (gethash "replies" c) [])
++                             (vector (diff-review--message (diff-review--author) body)))
++                    c)))))))
++
++(defun diff-review-set-resolved (review comment-id resolved)
++  "Set resolved state of COMMENT-ID in REVIEW to RESOLVED (idempotent)."
++  (with-current-buffer (diff-review--resolve-review-buffer review)
++    (diff-review--modify-comments
++     (lambda ()
++       (let ((c (or (diff-review--comment comment-id)
++                    (user-error "Comment not found: %s" comment-id))))
++         (if resolved
++             (puthash "resolved" t c)
++           (remhash "resolved" c)))))))
++
++(defun diff-review-set-verdict (review state &optional expected-head author)
++  "Submit commit-bound verdict STATE (\"approved\" or \"changes\") on REVIEW.
++When EXPECTED-HEAD is non-nil, signal a `user-error' if the review's
++current tip does not match EXPECTED-HEAD.  Optional AUTHOR overrides
++`diff-review-author'."
++  (unless (member state '("approved" "changes"))
++    (user-error "Invalid verdict state: %S" state))
++  (with-current-buffer (diff-review--resolve-review-buffer review)
++    (when (and expected-head (not (equal expected-head (or diff-review--moved diff-review--tip))))
++      (user-error "Review head moved: expected %s, actual %s"
++                  expected-head (or diff-review--moved diff-review--tip)))
++    (let ((diff-review-author (or author diff-review-author)))
++      (diff-review--set-verdict state))))
++
++(defun diff-review-goto-file (review path &optional line)
++  "Open PATH in REVIEW's native source buffer and optionally jump to LINE."
++  (with-current-buffer (diff-review--resolve-review-buffer review)
++    (let ((idx (diff-review--file-index path)))
++      (unless idx
++        (user-error "File not in review: %s" path))
++      (diff-review--open idx)
++      (when (and (integerp line) (> line 0))
++        (diff-review--goto-line line))
++      t)))
++
++(defun diff-review-goto-comment (review comment-id)
++  "Open the source buffer and jump to COMMENT-ID in REVIEW."
++  (with-current-buffer (diff-review--resolve-review-buffer review)
++    (unless (diff-review--comment comment-id)
++      (user-error "Comment not found: %s" comment-id))
++    (diff-review--goto-comment comment-id)
++    t))
++
+ (provide 'diff-review)
+ ;;; diff-review.el ends here
+diff --git a/test/diff-review-test.el b/test/diff-review-test.el
+index 7a01fbf..33aba68 100644
+--- a/test/diff-review-test.el
++++ b/test/diff-review-test.el
+@@ -1627,5 +1627,37 @@ file, the overview, the sidebar's and the file's headers."
+     (should-error (diff-review-approve) :type 'user-error)
+     (should-not (diff-review-test--verdict (current-buffer)))))
+ 
++(ert-deftest diff-review-test-programmatic-api-and-hooks ()
++  "Public programmatic API reads snapshots, mutates threads/verdicts, and runs hooks."
++  (diff-review-test--with-repo
++    (let ((wt (diff-review-test--worktree repo "wt" "-b" "api-branch"))
++          (events nil))
++      (diff-review-test--commit-in wt "a.txt" "a\nB\nc\nd\nE\n" "api commit")
++      (let ((diff-review-after-change-hook
++             (list (lambda (_file kind _details) (push kind events))))
++            (diff-review-verdict-hook
++             (list (lambda (_file state _head) (push (cons 'verdict-hook state) events)))))
++        (delete-other-windows)
++        (diff-review-branch "api-branch")
++        (let* ((review (current-buffer))
++               (snap (diff-review-snapshot review))
++               (tip (plist-get snap :tip)))
++          (should (stringp tip))
++          (should (diff-review-set-viewed review "a.txt" t))
++          (let ((c (diff-review-add-comment review "a.txt" '(2 . 2) "API note" nil "Reviewer")))
++            (diff-review-reply-comment review (gethash "id" c) "Reply" "Author")
++            (diff-review-set-resolved review (gethash "id" c) t)
++            (diff-review-set-resolved review (gethash "id" c) nil))
++          (should-error
++           (diff-review-set-verdict review "approved" "0000000000000000000000000000000000000000")
++           :type 'user-error)
++          (diff-review-set-verdict review "approved" tip "Reviewer")
++          (let ((after (diff-review-snapshot review)))
++            (should (eq (plist-get after :turn) 'merge))
++            (should (memq 'viewed events))
++            (should (memq 'comments events))
++            (should (memq 'verdict events))
++            (should (member '(verdict-hook . "approved") events))))))))
++
+ (provide 'diff-review-test)
+ ;;; diff-review-test.el ends here
+-- 
+2.56.0
+

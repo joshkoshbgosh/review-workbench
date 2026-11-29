@@ -1,0 +1,171 @@
+From d132892e5c4c94f2d937930c2152496fd80db0e2 Mon Sep 17 00:00:00 2001
+From: Josh <josh@example.com>
+Date: Sun, 29 Nov 2026 16:08:55 -0500
+Subject: [PATCH 1/2] Write review JSON atomically, preserve false, and reload
+ before capturing state
+
+---
+ diff-review.el           | 65 +++++++++++++++++++++++++---------------
+ test/diff-review-test.el |  2 +-
+ 2 files changed, 42 insertions(+), 25 deletions(-)
+
+diff --git a/diff-review.el b/diff-review.el
+index 9b0b94e..f242909 100644
+--- a/diff-review.el
++++ b/diff-review.el
+@@ -457,7 +457,7 @@ As (PATH . HASH); a path git has not is left to the overview's list."
+ (defun diff-review--read ()
+   "Parse the review file in the current buffer into the buffer's state."
+   (let* ((data (condition-case err
+-                   (json-parse-string (buffer-string) :null-object nil :false-object nil)
++                   (json-parse-string (buffer-string) :null-object nil :false-object :false)
+                  (error (user-error "Not a review file: %s" (error-message-string err)))))
+          (root (gethash "root" data))
+          (file-root (and buffer-file-name
+@@ -485,16 +485,23 @@ As (PATH . HASH); a path git has not is left to the overview's list."
+                                   (if (vectorp comments) comments [])))))
+ 
+ (defun diff-review--write ()
+-  "Write the buffer's state to its file, leaving the buffer unmodified.
++  "Write the buffer's state atomically to its file, leaving it unmodified.
+ Returns t, as `write-contents-functions' expects."
+-  (let ((file buffer-file-name)
+-        ;; Parsed null and false are nil: written back as null, not as {}.
+-        (json (json-serialize diff-review--data :null-object nil)))   ; here: no data in the temp buffer
+-    (with-temp-buffer
+-      (insert json)
+-      (json-pretty-print-buffer)
+-      (insert "\n")
+-      (write-region (point-min) (point-max) file nil 'quiet)))
++  (let* ((file buffer-file-name)
++         (dir (file-name-directory file))
++         (tmp (make-temp-file (expand-file-name ".diff-review-tmp-" dir)))
++         ;; Preserve JSON false values losslessly while writing nil as null.
++         (json (json-serialize diff-review--data :null-object nil :false-object :false)))
++    (unwind-protect
++        (progn
++          (with-temp-buffer
++            (insert json)
++            (json-pretty-print-buffer)
++            (insert "\n")
++            (write-region (point-min) (point-max) tmp nil 'quiet))
++          (rename-file tmp file t))
++      (when (file-exists-p tmp)
++        (ignore-errors (delete-file tmp)))))
+   (set-visited-file-modtime)
+   (set-buffer-modified-p nil)
+   t)
+@@ -507,12 +514,16 @@ Returns t, as `write-contents-functions' expects."
+ 
+ (defun diff-review--set-viewed (file flag)
+   "Mark FILE viewed at its current contents when FLAG, else unmark it, and write."
+-  (unless (verify-visited-file-modtime)   ; someone else wrote it: take theirs first
+-    (diff-review--revert))
+-  (if flag
+-      (puthash (plist-get file :path) (plist-get file :hash) diff-review--viewed)
+-    (remhash (plist-get file :path) diff-review--viewed))
+-  (diff-review--write))
++  (let ((path (plist-get file :path)))
++    (unless (verify-visited-file-modtime)   ; someone else wrote it: take theirs first
++      (diff-review--revert))
++    (let* ((fresh (and path (seq-find (lambda (f) (equal (plist-get f :path) path))
++                                      diff-review--files)))
++           (hash (plist-get (or fresh file) :hash)))
++      (if flag
++          (puthash path hash diff-review--viewed)
++        (remhash path diff-review--viewed)))
++    (diff-review--write)))
+ 
+ ;;;; Comments
+ 
+@@ -556,9 +567,13 @@ Returns t, as `write-contents-functions' expects."
+   "The comments on PATH, in the review's order."
+   (seq-filter (lambda (c) (equal (gethash "path" c) path)) diff-review--comments))
+ 
++(defun diff-review--resolved-p (comment)
++  "Non-nil when COMMENT is explicitly resolved."
++  (eq (gethash "resolved" comment) t))
++
+ (defun diff-review--open-count (comments)
+   "How many of COMMENTS are not resolved."
+-  (seq-count (lambda (c) (not (gethash "resolved" c))) comments))
++  (seq-count (lambda (c) (not (diff-review--resolved-p c))) comments))
+ 
+ (defun diff-review--file-index (path)
+   "The index of PATH among the review's files, or nil."
+@@ -584,15 +599,17 @@ appending beside Emacs loses nothing.  The review buffer must be current."
+   "Add a thread of BODY on LINES of PATH as BLOB has it, and return it.
+ Without PATH it is on the review as a whole.  The review buffer must be current."
+   (let ((c (make-hash-table :test #'equal)))
+-    (puthash "id" (diff-review--comment-id) c)
+     (when path
+       (puthash "path" path c)
+       (puthash "lines" (vector (car lines) (cdr lines)) c)
+       (when blob (puthash "blob" blob c)))
+     (diff-review--message (diff-review--author) body c)
+     (puthash "replies" [] c)
++    ;; Assign id inside modify-comments after any external revert so ids never collide.
+     (diff-review--modify-comments
+-     (lambda () (setq diff-review--comments (vconcat diff-review--comments (vector c)))))
++     (lambda ()
++       (puthash "id" (diff-review--comment-id) c)
++       (setq diff-review--comments (vconcat diff-review--comments (vector c)))))
+     c))
+ 
+ ;;;; The verdict
+@@ -625,10 +642,10 @@ The review buffer must be current."
+ (defun diff-review--set-verdict (state)
+   "Write the verdict STATE on the tip the review shows, and redraw.
+ The review buffer must be current."
++  (unless (verify-visited-file-modtime) ; someone else wrote it: take theirs first
++    (diff-review--revert))
+   (let ((tip (or diff-review--tip
+                  (user-error "A verdict is on a commit: this review is of the worktree"))))
+-    (unless (verify-visited-file-modtime) ; someone else wrote it: take theirs first
+-      (diff-review--revert))
+     ;; The same table: keys this does not know stay, as everywhere in the file.
+     (let ((verdict (gethash "verdict" diff-review--data)))
+       (unless (hash-table-p verdict)
+@@ -822,7 +839,7 @@ A directory holding only a directory is merged with it, as in a/b."
+   "The overview line of COMMENT: where it is, who wrote it, how it starts."
+   (let* ((path (gethash "path" comment))
+          (lines (diff-review--comment-lines comment))
+-         (resolved (gethash "resolved" comment))
++         (resolved (diff-review--resolved-p comment))
+          (replies (length (or (gethash "replies" comment) []))))
+     (propertize
+      (concat
+@@ -1862,7 +1879,7 @@ margin; the keys are hinted where they are bound, in a file."
+                                                      width nil nil (diff-review--glyph "…" "..."))
+                            (and (> (length replies) 0)
+                                 (propertize (format "  +%d" (length replies)) 'face 'shadow))))
+-                 (and (gethash "resolved" comment)
++                 (and (diff-review--resolved-p comment)
+                       (propertize (concat "  " (diff-review--glyph "✓" "*") " resolved")
+                                   'face 'success))
+                  (and stale (propertize "  outdated" 'face 'warning))))))
+@@ -2043,7 +2060,7 @@ The table at point may be stale once someone else's write is taken."
+   (interactive)
+   (diff-review--change-comment
+    (diff-review--thread-here)
+-   (lambda (c) (if (gethash "resolved" c) (remhash "resolved" c) (puthash "resolved" t c)))))
++   (lambda (c) (if (diff-review--resolved-p c) (remhash "resolved" c) (puthash "resolved" t c)))))
+ 
+ (defun diff-review-toggle-threads ()
+   "Draw every thread of the review open, or only the ones at point again."
+diff --git a/test/diff-review-test.el b/test/diff-review-test.el
+index d29d71e..7a01fbf 100644
+--- a/test/diff-review-test.el
++++ b/test/diff-review-test.el
+@@ -1105,7 +1105,7 @@ Redrawing after a write keeps each file's threads in that file."
+                   (insert-file-contents (expand-file-name "review.json" repo))
+                   (buffer-string))))
+       (should (string-match-p "\"severity\": \"nit\"" text))
+-      (should (string-match-p "\"resolved\": null" text)))))
++      (should (string-match-p "\"resolved\": false" text)))))
+ 
+ (ert-deftest diff-review-test-overview-lists-the-threads ()
+   "The overview lists every thread, RET reaching its lines, in or outside the diff."
+-- 
+2.56.0
+

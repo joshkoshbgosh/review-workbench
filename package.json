@@ -1,0 +1,35 @@
+{
+  "name": "review-workbench",
+  "type": "module",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Durable human-agent code review workbench built on diff-review, Effect UI, and agent-shell",
+  "sideEffects": [],
+  "exports": {
+    "./package.json": "./package.json",
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts",
+    "./protocols/*": "./src/protocols/*.ts",
+    "./ui/*": "./src/ui/*.ts"
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.src.json",
+    "check": "tsc -b tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:elisp": "${EMACS:-emacs} --batch -Q -L ../effect-ui-emacs/elisp -L elisp -L elisp/test -l ert -l review-workbench-test -f ert-run-tests-batch-and-exit",
+    "start": "node src/Daemon.ts",
+    "start:stdio": "node src/Daemon.ts --stdio"
+  },
+  "dependencies": {
+    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@main",
+    "@effect/ui-emacs": "file:../effect-ui-emacs/packages/ui-emacs",
+    "effect": "^4.1.6"
+  },
+  "devDependencies": {
+    "@effect/vitest": "^4.1.6",
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.1"
+  }
+}
